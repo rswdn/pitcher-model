@@ -116,6 +116,7 @@ class MLBClient:
                 return payload
             except HTTPError as exc:
                 last_error = exc
+                exc.close()
                 if exc.code not in {429, 500, 502, 503, 504}:
                     break
             except (URLError, TimeoutError, json.JSONDecodeError) as exc:
@@ -124,7 +125,7 @@ class MLBClient:
             if attempt + 1 < self.attempts:
                 self._sleeper(0.25 * (2**attempt))
 
-        raise MLBImportError(f"request failed after {self.attempts} attempt(s): {url}") from last_error
+        raise MLBImportError(f"request failed after {attempt + 1} attempt(s): {url}") from last_error
 
     def schedule(self, start_date: date, end_date: date) -> dict[str, Any]:
         return self._get_json(
@@ -145,23 +146,29 @@ def completed_regular_season_games(payload: Mapping[str, Any]) -> list[dict[str,
     """Return final regular-season games from a schedule response."""
 
     games: list[dict[str, Any]] = []
-    dates = payload.get("dates", [])
+    dates = payload.get("dates")
     if not isinstance(dates, list):
         raise MLBImportError("invalid schedule dates")
 
     for date_group in dates:
         group = _mapping(date_group, "schedule date")
-        group_games = group.get("games", [])
+        group_games = group.get("games")
         if not isinstance(group_games, list):
             raise MLBImportError("invalid schedule games")
         for raw_game in group_games:
             game = _mapping(raw_game, "schedule game")
             status = _mapping(game.get("status"), "game status")
+            game_type = _text("gameType", game.get("gameType"))
+            game_state = _text("codedGameState", status.get("codedGameState"))
             # Postponed games can misleadingly report abstractGameState=Final.
             # codedGameState=F is the stable indicator that a box score is final.
-            if game.get("gameType") != "R" or status.get("codedGameState") != "F":
+            if game_type != "R" or game_state != "F":
                 continue
-            games.append(dict(game))
+            validated = dict(game)
+            validated["gamePk"] = _integer("game_pk", game.get("gamePk"))
+            if validated["gamePk"] == 0:
+                raise MLBImportError("game_pk must be positive")
+            games.append(validated)
 
     return sorted(games, key=lambda game: (str(game.get("officialDate", "")), int(game["gamePk"])))
 
@@ -243,6 +250,7 @@ def import_outcomes(
 
     games = completed_regular_season_games(client.schedule(start_date, end_date))
     outcomes: list[dict[str, object]] = []
+    seen_games: set[int] = set()
     for game in games:
         try:
             official_date = date.fromisoformat(str(game.get("officialDate")))
@@ -253,6 +261,9 @@ def import_outcomes(
         # Schedule results may include a postponed game's future makeup date.
         if not start_date <= official_date <= end_date:
             continue
+        if game["gamePk"] in seen_games:
+            raise MLBImportError(f"duplicate schedule game: {game['gamePk']}")
+        seen_games.add(game["gamePk"])
         outcomes.extend(outcomes_for_game(game, client.boxscore(int(game["gamePk"])), rules))
 
     outcomes.sort(key=lambda row: (str(row["official_date"]), int(row["game_pk"]), int(row["pitcher_id"])))

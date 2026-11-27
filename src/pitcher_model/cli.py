@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import json
+import sqlite3
 import sys
 from datetime import date
 from pathlib import Path
 
-from .legacy import print_demo
 from .mlb import MLBClient, import_outcomes, write_outcomes
 from .target import DEFAULT_RULES, TargetRules
+from .validation import validate_outcomes
 
 
 def _iso_date(value: str) -> date:
@@ -38,6 +40,37 @@ def build_parser() -> argparse.ArgumentParser:
 
     demo = subcommands.add_parser("demo", help="run the synthetic legacy scoring demo")
     demo.add_argument("--input", required=True, type=Path)
+    validator = subcommands.add_parser(
+        "validate-outcomes", help="validate a categories_v1 outcomes CSV"
+    )
+    validator.add_argument("--input", required=True, type=Path)
+
+    loader = subcommands.add_parser("load-outcomes", help="publish outcomes to SQLite")
+    loader.add_argument("--input", required=True, type=Path)
+    loader.add_argument("--database", required=True, type=Path)
+
+    backtest = subcommands.add_parser(
+        "backtest", help="evaluate start/sit tiers on historical starter outcomes"
+    )
+    backtest.add_argument("--input", required=True, type=Path)
+    backtest.add_argument(
+        "--start-date", required=True, type=_iso_date, help="first date to evaluate"
+    )
+
+    predictions = subcommands.add_parser(
+        "load-predictions", help="publish pitcher-only historical predictions to SQLite"
+    )
+    predictions.add_argument("--input", required=True, type=Path)
+    predictions.add_argument("--database", required=True, type=Path)
+    predictions.add_argument(
+        "--start-date", required=True, type=_iso_date, help="first date to publish"
+    )
+
+    server = subcommands.add_parser("serve", help="run the read-only pitcher API")
+    server.add_argument("--database", required=True, type=Path)
+    server.add_argument("--host", default="127.0.0.1")
+    server.add_argument("--port", type=int, default=8000)
+    server.add_argument("--cors-origin", action="append", default=[])
     return parser
 
 
@@ -74,7 +107,48 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if arguments.command == "demo":
+            from .legacy import print_demo
+
             print_demo(arguments.input)
+            return 0
+
+        if arguments.command == "validate-outcomes":
+            report = validate_outcomes(arguments.input)
+            print(f"Checked {report.row_count} starter outcomes across {report.game_count} games")
+            for error in report.errors:
+                print(f"error: {error}", file=sys.stderr)
+            if report.errors:
+                return 1
+            print("Valid categories_v1 outcomes")
+            return 0
+
+        if arguments.command == "load-outcomes":
+            from .store import load_outcomes
+
+            count = load_outcomes(arguments.input, arguments.database)
+            print(f"Published {count} starter outcomes to {arguments.database}")
+            return 0
+
+        if arguments.command == "backtest":
+            from .backtest import backtest_outcomes
+
+            print(json.dumps(backtest_outcomes(arguments.input, arguments.start_date), indent=2))
+            return 0
+
+        if arguments.command == "load-predictions":
+            from .store import load_predictions
+
+            count = load_predictions(arguments.input, arguments.database, arguments.start_date)
+            print(f"Published {count} replay predictions to {arguments.database}")
+            return 0
+
+        if arguments.command == "serve":
+            import uvicorn
+
+            from .api import create_app
+
+            app = create_app(arguments.database, cors_origins=tuple(arguments.cors_origin))
+            uvicorn.run(app, host=arguments.host, port=arguments.port)
             return 0
 
         rules = _target_rules(arguments)
@@ -84,6 +158,6 @@ def main(argv: list[str] | None = None) -> int:
         write_outcomes(rows, arguments.output)
         print(f"Wrote {len(rows)} starter outcomes to {arguments.output}")
         return 0
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

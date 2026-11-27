@@ -5,8 +5,13 @@ description = "Reproducible fantasy-baseball pitcher start scoring and outcome t
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "fastapi>=0.115",
     "pandas>=3.0.3",
+    "uvicorn>=0.34",
 ]
+
+[dependency-groups]
+dev = ["httpx>=0.28"]
 
 [project.scripts]
 pitcher-model = "pitcher_model.cli:main"

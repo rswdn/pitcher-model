@@ -5,6 +5,7 @@ import unittest
 from datetime import date
 from pathlib import Path
 from urllib.error import HTTPError
+from unittest.mock import Mock
 
 from pitcher_model.mlb import (
     MLBClient,
@@ -162,6 +163,78 @@ class MLBImporterTests(unittest.TestCase):
         client = StubClient([], {})
         with self.assertRaises(ValueError):
             import_outcomes(client, date(2026, 6, 2), date(2026, 6, 1), DEFAULT_RULES)  # type: ignore[arg-type]
+
+    def test_malformed_schedule_identifiers_fail_clearly(self) -> None:
+        for value in (None, "bad", True, -1, 0, 1.5):
+            with self.subTest(value=value):
+                malformed = game()
+                malformed["gamePk"] = value
+                with self.assertRaisesRegex(MLBImportError, "game_pk"):
+                    completed_regular_season_games({"dates": [{"games": [malformed]}]})
+
+    def test_missing_schedule_fields_are_not_an_empty_schedule(self) -> None:
+        for payload in ({}, {"dates": [{}]}, {"dates": None}):
+            with self.subTest(payload=payload), self.assertRaises(MLBImportError):
+                completed_regular_season_games(payload)
+
+    def test_missing_game_classification_does_not_silently_drop_game(self) -> None:
+        for field in ("gameType", "codedGameState"):
+            with self.subTest(field=field):
+                malformed = game()
+                if field == "gameType":
+                    del malformed[field]
+                else:
+                    del malformed["status"][field]
+                with self.assertRaisesRegex(MLBImportError, field):
+                    completed_regular_season_games({"dates": [{"games": [malformed]}]})
+
+    def test_missing_boxscore_fields_fail_clearly(self) -> None:
+        for name in ("hits", "earnedRuns", "baseOnBalls", "strikeOuts", "pitchesThrown"):
+            with self.subTest(field=name):
+                box = boxscore()
+                del box["teams"]["away"]["players"]["ID101"]["stats"]["pitching"][name]
+                with self.assertRaisesRegex(MLBImportError, name):
+                    outcomes_for_game(game(), box, DEFAULT_RULES)
+
+    def test_duplicate_schedule_games_fail(self) -> None:
+        client = StubClient([game(), game()], {123: boxscore()})
+        with self.assertRaisesRegex(MLBImportError, "duplicate schedule game"):
+            import_outcomes(client, date(2026, 6, 1), date(2026, 6, 1), DEFAULT_RULES)
+
+    def test_empty_schedule_does_not_fetch_boxscores(self) -> None:
+        client = Mock()
+        client.schedule.return_value = {"dates": []}
+        self.assertEqual(import_outcomes(client, date(2026, 6, 1), date(2026, 6, 1), DEFAULT_RULES), [])
+        client.boxscore.assert_not_called()
+
+    def test_exhausted_retries_and_non_retryable_errors(self) -> None:
+        for code, expected_attempts in ((503, 3), (429, 3), (404, 1)):
+            with self.subTest(code=code):
+                opener = Mock(side_effect=lambda *a, **kw: self.raise_http_error(code))
+                sleeper = Mock()
+                client = MLBClient(opener=opener, sleeper=sleeper)
+                with self.assertRaisesRegex(MLBImportError, f"after {expected_attempts} attempt"):
+                    client.schedule(date(2026, 6, 1), date(2026, 6, 1))
+                self.assertEqual(opener.call_count, expected_attempts)
+                self.assertEqual(sleeper.call_count, expected_attempts - 1)
+
+    @staticmethod
+    def raise_http_error(code):
+        raise HTTPError("https://example.test", code, "failure", {}, None)
+
+    def test_bad_json_and_timeouts_exhaust_retries(self) -> None:
+        for opener in (Mock(side_effect=lambda *a, **kw: io.BytesIO(b"{")),
+                       Mock(side_effect=TimeoutError("timeout"))):
+            with self.subTest(opener=opener):
+                client = MLBClient(opener=opener, sleeper=lambda _: None)
+                with self.assertRaisesRegex(MLBImportError, "after 3 attempt"):
+                    client.schedule(date(2026, 6, 1), date(2026, 6, 1))
+                self.assertEqual(opener.call_count, 3)
+
+    def test_non_object_json_fails_clearly(self) -> None:
+        client = MLBClient(opener=lambda *a, **kw: io.BytesIO(b"[]"))
+        with self.assertRaisesRegex(MLBImportError, "unexpected response"):
+            client.schedule(date(2026, 6, 1), date(2026, 6, 1))
 
 
 if __name__ == "__main__":
